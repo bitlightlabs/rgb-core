@@ -315,6 +315,31 @@ pub trait ContractVerify<Seal: RgbSeal>: ContractApi<Seal> {
                 diag_opid_ns += opid_started_at.elapsed().as_nanos();
             }
 
+            // Every disclosed seal definition must belong to the output it is reported under: `pos` is
+            // the index of a destructible output, and the definition must commit to that very
+            // output's auth token. Everything downstream keys a definition by `CellAddr::new(opid,
+            // pos)` -- the seal map below that inputs are closed against, and the contract's own
+            // storage -- so a definition reported under another output's position would be taken
+            // for the seal of a cell it does not define.
+            //
+            // This is about the definitions that *are* disclosed. A partial disclosure, or none at
+            // all, stays valid: some seals are known to us only by their auth token. Nor is the
+            // token required to be unique among the outputs.
+            //
+            // It runs before the known-operation short circuit on purpose. That short circuit
+            // trusts what was stored for the operation earlier, and data accepted before this check
+            // existed must not ride past it.
+            #[cfg(feature = "verify-diagnostics")]
+            let subset_started_at = diag_enabled.then(std::time::Instant::now);
+            let mispositioned = mispositioned_seal::<Seal>(&block.operation, &block.defined_seals);
+            #[cfg(feature = "verify-diagnostics")]
+            if let Some(subset_started_at) = subset_started_at {
+                diag_subset_ns += subset_started_at.elapsed().as_nanos();
+            }
+            if let Some((pos, reported, expected)) = mispositioned {
+                return Err(VerificationError::SealPositionMismatch { opid, pos, reported, expected });
+            }
+
             // If the full operation aux data has already been accepted, the
             // stored seal definitions were validated against this operation
             // before. Unknown or partially known aux data still falls through
@@ -354,43 +379,6 @@ pub trait ContractVerify<Seal: RgbSeal>: ContractApi<Seal> {
                     self.stage_known_operation(opid, &block.operation);
                 }
                 continue;
-            }
-
-            // We need to check that all seal definitions strictly match operation-defined destructible cells
-            // It is a subset and not an equal set since some seals might be unknown to us:
-            // we know their commitment auth token but do not know the definition.
-            #[cfg(feature = "verify-diagnostics")]
-            let subset_started_at = diag_enabled.then(std::time::Instant::now);
-            let reported_is_subset = block.defined_seals.values().all(|seal| {
-                let auth = seal.auth_token();
-                block
-                    .operation
-                    .destructible_out
-                    .iter()
-                    .any(|cell| cell.auth == auth)
-            });
-            #[cfg(feature = "verify-diagnostics")]
-            if let Some(subset_started_at) = subset_started_at {
-                diag_subset_ns += subset_started_at.elapsed().as_nanos();
-            }
-            if !reported_is_subset {
-                let defined = block
-                    .operation
-                    .destructible_out
-                    .iter()
-                    .map(|cell| cell.auth)
-                    .collect::<BTreeSet<_>>();
-                let reported = block
-                    .defined_seals
-                    .values()
-                    .map(|seal| seal.auth_token())
-                    .collect::<BTreeSet<_>>();
-                let sources = block
-                    .defined_seals
-                    .iter()
-                    .map(|(pos, seal)| (*pos, seal.to_string()))
-                    .collect();
-                return Err(VerificationError::SealsDefinitionMismatch { opid, reported, defined, sources });
             }
 
             // Collect single-use seal closings by the operation
@@ -629,10 +617,28 @@ pub trait ContractVerify<Seal: RgbSeal>: ContractApi<Seal> {
 
         Ok(())
     }
-
 }
 
 impl<Seal: RgbSeal, C: ContractApi<Seal>> ContractVerify<Seal> for C {}
+
+/// Finds the first disclosed seal definition which is reported under a position it does not
+/// belong to, returning the position, the auth token of the reported definition and the auth token
+/// of the operation output at that position (`None` if the position is out of range).
+///
+/// Disclosure may be partial or empty; only the definitions present in `defined_seals` are checked.
+pub fn mispositioned_seal<Seal: RgbSeal>(
+    operation: &Operation,
+    defined_seals: &SmallOrdMap<u16, Seal::Definition>,
+) -> Option<(u16, AuthToken, Option<AuthToken>)> {
+    defined_seals.iter().find_map(|(pos, seal)| {
+        let reported = seal.auth_token();
+        let expected = operation
+            .destructible_out
+            .get(usize::from(*pos))
+            .map(|cell| cell.auth);
+        (expected != Some(reported)).then_some((*pos, reported, expected))
+    })
+}
 
 /// Errors returned from the verification.
 #[derive(Display, Error, From)]
@@ -671,6 +677,21 @@ pub enum VerificationError<Seal: RgbSeal> {
         reported: BTreeSet<AuthToken>,
         defined: BTreeSet<AuthToken>,
         sources: BTreeMap<u16, String>,
+    },
+
+    /// seal definition reported for output {pos} of the operation {opid} does not belong to that
+    /// output.
+    ///
+    /// Auth token of the reported definition: {reported}
+    ///
+    /// Auth token of the output at that position: {expected:?}
+    #[allow(missing_docs)]
+    SealPositionMismatch {
+        opid: Opid,
+        pos: u16,
+        reported: AuthToken,
+        /// `None` when the operation has no destructible output at `pos`.
+        expected: Option<AuthToken>,
     },
 
     /// Eror returned by the virtual machine script.
@@ -999,26 +1020,7 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "seals, reported to be defined by the operation \
-                               k7fHvPyBlnM8m1n0QUaqNhB0I8kTwWXmi7nB_ZjTGVc, do match the assignments in the \
-                               operation.
-Actual operation seals from the assignments: {
-    AuthToken(
-        fe256(
-            0x0000141b74832b85ca7bc7e2899cc3e5617a29ac4340f09b105524a6f62bd597,
-        ),
-    ),
-}
-Reported seals: {
-    AuthToken(
-        fe256(
-            0x000046c31ad97975e90e4ab2ee247f0e2f39ec8461823023e977cc14bcda14f5,
-        ),
-    ),
-}
-Sources for the reported seals: {
-    0: \"~:0/00000000000000000000000000000000000000000000000000000000000000000000000000000000\",
-}")]
+    #[should_panic(expected = "seal definition reported for output 0 of the operation")]
     fn invalid_seals() {
         let genesis = genesis();
         let genesis_op = genesis.to_operation(genesis.codex_id.to_byte_array().into());
@@ -1191,5 +1193,161 @@ Details: seal \
             },
         ]);
         run(reader).unwrap();
+    }
+
+    const SEAL_2: WTxoSeal = WTxoSeal {
+        primary: WOutpoint::Wout(Vout::from_u32(7)),
+        secondary: TxoSealExt::Fallback(Outpoint::coinbase()),
+    };
+
+    /// An operation with two destructible outputs: output 0 is sealed with `SEAL_1`, output 1 with
+    /// `SEAL_2`.
+    fn two_output_op(tag: u64, contract_id: ContractId) -> Operation {
+        let mut op = seal_source_op(tag, contract_id);
+        op.destructible_out = small_vec![
+            StateCell {
+                data: StateValue::None,
+                auth: SEAL_1.auth_token(),
+                lock: None
+            },
+            StateCell {
+                data: StateValue::None,
+                auth: SEAL_2.auth_token(),
+                lock: None
+            }
+        ];
+        op
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn evaluate_with_seals(defined_seals: SmallOrdMap<u16, WTxoSeal>) -> Result<(), VerificationError<TxoSeal>> {
+        let genesis = genesis();
+        let genesis_op = genesis.to_operation(genesis.codex_id.to_byte_array().into());
+        let producer = two_output_op(31, contract().contract_id);
+        contract().evaluate(TestReader::new(vec![
+            OperationSeals { operation: genesis_op, defined_seals: none!(), witness: None },
+            OperationSeals { operation: producer, defined_seals, witness: None },
+        ]))
+    }
+
+    /// Both definitions belong to the operation, so the set of reported auth tokens is a subset of
+    /// the operation's -- which is all the previous check asked for. Each one sits under the other
+    /// output's position.
+    #[test]
+    fn swapped_seal_positions_are_refused() {
+        let err = evaluate_with_seals(small_bmap! { 0 => SEAL_2, 1 => SEAL_1 }).unwrap_err();
+        match err {
+            VerificationError::SealPositionMismatch { pos, reported, expected, .. } => {
+                assert_eq!(pos, 0);
+                assert_eq!(reported, SEAL_2.auth_token());
+                assert_eq!(expected, Some(SEAL_1.auth_token()));
+            }
+            other => panic!("expected a position mismatch, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn a_single_seal_under_another_outputs_position_is_refused() {
+        let err = evaluate_with_seals(small_bmap! { 1 => SEAL_1 }).unwrap_err();
+        assert!(
+            matches!(err, VerificationError::SealPositionMismatch { pos: 1, .. }),
+            "expected a position mismatch at 1, got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_seal_reported_beyond_the_operation_outputs_is_refused() {
+        let err = evaluate_with_seals(small_bmap! { 2 => SEAL_1 }).unwrap_err();
+        match err {
+            VerificationError::SealPositionMismatch { pos, expected, .. } => {
+                assert_eq!(pos, 2);
+                assert_eq!(expected, None, "the operation has no output at that position");
+            }
+            other => panic!("expected a position mismatch, got: {other}"),
+        }
+    }
+
+    /// Disclosure may be partial or empty: the check is about the definitions that are present.
+    /// These runs get past seal validation and stop later, on the producer having no witness.
+    #[test]
+    fn partial_and_empty_disclosure_stay_valid() {
+        for defined_seals in [
+            none!(),
+            small_bmap! { 0 => SEAL_1 },
+            small_bmap! { 1 => SEAL_2 },
+            small_bmap! { 0 => SEAL_1, 1 => SEAL_2 },
+        ] {
+            let outcome = evaluate_with_seals(defined_seals.clone());
+            assert!(
+                !matches!(
+                    outcome,
+                    Err(VerificationError::SealPositionMismatch { .. }
+                        | VerificationError::SealsDefinitionMismatch { .. })
+                ),
+                "a correctly positioned disclosure {defined_seals:?} must pass seal validation, got: {outcome:?}"
+            );
+        }
+    }
+
+    /// Two outputs may carry the same auth token; the definition is then valid under either
+    /// position, and uniqueness is not something this check asks for.
+    #[test]
+    fn outputs_sharing_an_auth_token_accept_the_definition_under_each_position() {
+        let genesis = genesis();
+        let genesis_op = genesis.to_operation(genesis.codex_id.to_byte_array().into());
+        let mut producer = two_output_op(32, contract().contract_id);
+        producer.destructible_out[1].auth = SEAL_1.auth_token();
+        assert!(mispositioned_seal::<TxoSeal>(&producer, &small_bmap! { 0 => SEAL_1, 1 => SEAL_1 }).is_none());
+        let outcome = contract().evaluate(TestReader::new(vec![
+            OperationSeals { operation: genesis_op, defined_seals: none!(), witness: None },
+            OperationSeals {
+                operation: producer,
+                defined_seals: small_bmap! { 0 => SEAL_1, 1 => SEAL_1 },
+                witness: None,
+            },
+        ]));
+        assert!(!matches!(outcome, Err(VerificationError::SealPositionMismatch { .. })), "{outcome:?}");
+    }
+
+    /// The known-operation short circuit trusts what is already stored for the operation. A store
+    /// that accepted a misplaced definition before this check existed reports the operation, its
+    /// witness and exactly these seals as known; the check has to run ahead of that shortcut.
+    #[test]
+    fn a_fully_known_operation_does_not_skip_the_position_check() {
+        let genesis = genesis();
+        let genesis_op = genesis.to_operation(genesis.codex_id.to_byte_array().into());
+        let contract_id = contract().contract_id;
+        let producer = two_output_op(33, contract_id);
+        let producer_opid = producer.opid();
+        let known_witness = SealWitness::new(strict_dumb!(), strict_dumb!());
+        let misplaced: SmallOrdMap<u16, WTxoSeal> = small_bmap! { 0 => SEAL_2, 1 => SEAL_1 };
+
+        let mut contract = contract();
+        contract.known_ops.insert(producer_opid, producer.clone());
+        contract
+            .seal_definitions
+            .insert(producer_opid, misplaced.iter().map(|(pos, seal)| (*pos, *seal)).collect());
+        contract
+            .witnesses
+            .insert(producer_opid, vec![known_witness.clone()]);
+        assert!(
+            contract.are_seals_known(producer_opid, &misplaced),
+            "the fixture must take the fully-known path, or this test proves nothing"
+        );
+
+        let err = contract
+            .evaluate(TestReader::new(vec![
+                OperationSeals { operation: genesis_op, defined_seals: none!(), witness: None },
+                OperationSeals {
+                    operation: producer,
+                    defined_seals: misplaced,
+                    witness: Some(known_witness),
+                },
+            ]))
+            .unwrap_err();
+        assert!(
+            matches!(err, VerificationError::SealPositionMismatch { opid, pos: 0, .. } if opid == producer_opid),
+            "expected the stored misplaced definition to be refused, got: {err}"
+        );
     }
 }
